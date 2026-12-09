@@ -41,6 +41,7 @@ import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.Transports;
+import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -66,6 +67,7 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -117,6 +119,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     private final ShardId shardId;
     private final String nodeEphemeralId;
     private final Function<String, BlobLocation> uploadedBlobLocationsSupplier;
+    private final long mergedSegmentMinSizeInBytes;
     private final NavigableSet<PendingCompoundCommit> pendingCompoundCommits;
     // The directory of the Lucene commits, which all share the same instance
     private final Directory directory;
@@ -198,6 +201,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         this.directory = Objects.requireNonNull(directory);
         this.nodeEphemeralId = nodeEphemeralId;
         this.uploadedBlobLocationsSupplier = uploadedBlobLocationsSupplier;
+        // TODO(merge-blobs) Make the threshold configurable
+        this.mergedSegmentMinSizeInBytes = 1024L;
         this.pendingCompoundCommits = new ConcurrentSkipListSet<>();
         this.primaryTermAndGeneration = new PrimaryTermAndGeneration(primaryTerm, generation);
         this.bccBlob = new BccBlob(primaryTermAndGeneration);
@@ -344,9 +349,12 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         var internalFilesSize = 0L;
         var copiedGenerationalFilesSize = 0L;
         for (String commitFile : reference.getCommitFiles()) {
+            boolean isGenerationalFile = isGenerationalFile(commitFile);
             boolean isAdditionalFile = reference.getAdditionalFiles().contains(commitFile);
-            boolean shouldCopyGenerationalFile = isFirstCommit && isGenerationalFile(commitFile);
-            if (isAdditionalFile || shouldCopyGenerationalFile) {
+            boolean shouldCopyGenerationalFile = isFirstCommit && isGenerationalFile;
+            var mergeBlobLocation = optionalMergeBlobLocation(commitFile, isAdditionalFile, isGenerationalFile, segmentsMetadata);
+
+            if ((isAdditionalFile && mergeBlobLocation.isEmpty()) || shouldCopyGenerationalFile) {
                 assert internalLocations.containsKey(commitFile) == false : commitFile;
                 var fileLength = directory.fileLength(commitFile);
                 internalFiles.add(new InternalFile(commitFile, fileLength));
@@ -359,8 +367,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                     copiedGenerationalFilesSize += fileLength;
                 }
             } else {
-                var blobLocation = internalLocations.get(commitFile);
-                assert blobLocation != null || isGenerationalFile(commitFile) == false : commitFile;
+                var blobLocation = mergeBlobLocation.orElseGet(() -> internalLocations.get(commitFile));
+                assert blobLocation != null || isGenerationalFile == false : commitFile;
                 if (blobLocation == null) {
                     blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
                     assert blobLocation != null : commitFile;
@@ -701,6 +709,48 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             });
         }
         return true;
+    }
+
+    /**
+     * Finds the location in a merge blob of a new file of a large merged segment, which is then referenced by the commit instead of being
+     * added to it. Generational files are never considered, as they can be created after the merged segment was uploaded in a merge blob.
+     *
+     * @return the location of the file in a merge blob, or an empty optional if the file must be added to the commit
+     */
+    private Optional<BlobLocation> optionalMergeBlobLocation(
+        String commitFile,
+        boolean isAdditionalFile,
+        boolean isGenerationalFile,
+        LuceneSegmentsMetadata segmentsMetadata
+    ) {
+        assert StatelessPlugin.MERGE_BLOBS_ENABLED || segmentsMetadata.mergedSegmentSizesInBytes().isEmpty()
+            : "merged segments sizes are only read when merge blobs are enabled but got " + segmentsMetadata.mergedSegmentSizesInBytes();
+
+        if (StatelessPlugin.MERGE_BLOBS_ENABLED == false || isGenerationalFile || isAdditionalFile == false) {
+            return Optional.empty();
+        }
+
+        final Long mergedSegmentSizeInBytes = segmentsMetadata.mergedSegmentSizesInBytes().get(IndexFileNames.parseSegmentName(commitFile));
+        if (mergedSegmentSizeInBytes == null || mergedSegmentSizeInBytes < mergedSegmentMinSizeInBytes) {
+            return Optional.empty();
+        }
+
+        final var blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
+        if (blobLocation == null) {
+            // TODO(merge-blobs) Until merge blobs are uploaded for real, this is not an error: the file is added to the commit
+            // assert false : "expected merge blob location";
+            logger.debug(
+                "{}{} no merge blob contains [{}] although its merged segment has a size of [{}] bytes, adding it to the commit",
+                shardId,
+                primaryTermAndGeneration,
+                commitFile,
+                mergedSegmentSizeInBytes
+            );
+            return Optional.empty();
+        }
+        assert blobLocation.blob() instanceof MergeBlob merge && merge.primaryTerm() <= primaryTermAndGeneration.primaryTerm()
+            : "expected a MergeBlob for [" + commitFile + "] but got " + blobLocation;
+        return Optional.of(blobLocation);
     }
 
     private ReplicatedContent getReplicatedContent(

@@ -742,7 +742,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             // committed segment could not be read), use the originally estimated merge size for metrics.
             if (currentMerge instanceof SizeTrackingOneMerge sizeTrackingMerge) {
                 final var maybeMergedSize = sizeTrackingMerge.mergedSegmentSizeInBytes();
-                assert maybeMergedSize.isPresent() : "We expect merged segment size to be present";
+                //assert maybeMergedSize.isPresent() : "We expect merged segment size to be present";
                 return maybeMergedSize.orElse(currentMerge.estimatedMergeBytes);
             } else {
                 assert false

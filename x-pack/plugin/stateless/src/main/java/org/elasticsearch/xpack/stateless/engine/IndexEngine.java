@@ -1218,6 +1218,11 @@ public class IndexEngine extends InternalEngine {
                     if (warmer != null && mergeInfo != null) {
                         warmer.onMergeFinished(mergeInfo, this);
                     }
+                    if (MERGE_BLOBS_ENABLED && mergeInfo != null && (success == false || segmentDropped)) {
+                        // The merged segment is discarded (the merge was aborted or failed, or the segment was dropped because all its
+                        // documents were deleted), so no commit will ever reference the merge blob that was uploaded for it, if any.
+                        statelessCommitService.releaseUncommittedMergeBlob(shardId, mergeInfo.info.getId());
+                    }
                 } finally {
                     super.mergeFinished(success, segmentDropped);
                 }
