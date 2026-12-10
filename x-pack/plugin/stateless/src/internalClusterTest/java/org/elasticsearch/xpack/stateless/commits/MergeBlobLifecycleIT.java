@@ -23,6 +23,8 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.EngineConfig;
@@ -49,6 +51,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -133,6 +136,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             queue.add(merge);
             try {
                 merge.release().get();
+                System.out.println();
             } catch (Exception e) {
                 // a MergeAbortedException, which is an IOException, aborts the merge, any other failure fails it
                 if (e.getCause() instanceof IOException ioException) {
@@ -204,6 +208,11 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             // the warmer of the test can change while the engine of the shard is running
             return reader -> mergedSegmentWarmer.warm(reader);
         }
+    }
+
+    @Override
+    protected boolean injectMergeBlobs() {
+        return !MERGE_BLOBS_ENABLED && super.injectMergeBlobs();
     }
 
     @Override
@@ -295,12 +304,8 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         assertThat(commitService.getSafe(shardId).getBlobReferenceMap().containsKey(mergeBlob), equalTo(false));
         assertThat(commitService.getSafe(shardId).getPendingMergeBlobReferences().isEmpty(), equalTo(true));
 
-        if (randomBoolean()) {
-            refresh(indexName);
-        }
-
         // check that files of the new merge segment are not published in a commit yet
-        try (var indexCommitRef = indexShard.acquireIndexCommitForSnapshot()) {
+        try (var indexCommitRef = indexShard.acquireLastIndexCommit(false)) {
             for (var commitFile : indexCommitRef.getIndexCommit().getFileNames()) {
                 assertThat(mergeFiles.contains(commitFile), equalTo(false));
             }
@@ -328,15 +333,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         // the merge blob is tracked, retained until a commit includes the merged segment, and the files of the merged segment are located in it
         assertThat(commitService.getSafe(shardId).getBlobReferenceMap().get(mergeBlob), sameInstance(mergeBlobReference));
         assertThat(commitService.getSafe(shardId).getPendingMergeBlobReferences().contains(mergeBlobReference), equalTo(true));
-
-        final boolean createCommitAfterMergeUpload = randomBoolean();
-        if (createCommitAfterMergeUpload) {
-            int n = randomIntBetween(1, 3);
-            for (int i = 0; i < n; i++) {
-                indexDocs(indexName, randomIntBetween(50, 200));
-                refresh(indexName);
-            }
-        }
+        assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
 
         for (var mergeFile : mergeFiles) {
             // Merge files have a blob location now
@@ -347,13 +344,23 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             assertThat(indexDirectory.fileLength(mergeFile), equalTo(mergeBlobLocations.get(mergeFile).fileLength()));
         }
 
-        try (var indexCommitRef = indexShard.acquireIndexCommitForSnapshot()) {
+        final boolean createCommitAfterMergeUpload = randomBoolean();
+        if (createCommitAfterMergeUpload) {
+            int n = randomIntBetween(1, 3);
+            for (int i = 0; i < n; i++) {
+                indexDocs(indexName, randomIntBetween(50, 200));
+                refresh(indexName);
+            }
+        }
+
+        try (var indexCommitRef = indexShard.acquireLastIndexCommit(false)) {
             for (var commitFile : indexCommitRef.getIndexCommit().getFileNames()) {
                 assertThat(mergeFiles.contains(commitFile), equalTo(false));
             }
         }
 
         // if a BCC was created after the merge upload but before prefetching is completed, it doesn't reference any of the new merge files yet
+        assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
         if (createCommitAfterMergeUpload) {
             var bcc = commitService.getLatestUploadedBcc(indexShard.shardId());
             Set<String> bccAllInternalFiles = bcc.getAllInternalFiles();
@@ -374,7 +381,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
 
         if (abortMergeAfterMergeUpload) {
             // the aborted merge is discarded: its segment is not published in a commit
-            try (var indexCommitRef = indexShard.acquireIndexCommitForSnapshot()) {
+            try (var indexCommitRef = indexShard.acquireLastIndexCommit(false)) {
                 for (var commitFile : indexCommitRef.getIndexCommit().getFileNames()) {
                     assertThat(mergeFiles.contains(commitFile), equalTo(false));
                 }
@@ -388,10 +395,12 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
                     assertThat(commitService.getBlobLocation(shardId, mergeFile), nullValue());
                 }
             });
+            assertThat(mergeBlobReference.hasReferences(), equalTo(false));
             return;
         }
 
         // publishes the merged segment in a commit
+        assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
         refresh(indexName);
 
         // the commit references the files of the merged segment in the merge blob, instead of copying them in the VBCC
@@ -404,7 +413,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         // once the VBCC is uploaded, the cache directory serves the files of the merged segment from the merge blob
         flush(indexName);
         assertBusy(() -> {
-            final var cachedLocations = cacheDirectory.getBlobFileRanges().stream().map(ranges -> ranges.blobLocation()).toList();
+            final var cachedLocations = cacheDirectory.getBlobFileRanges().stream().map(BlobFileRanges::blobLocation).toList();
             for (var mergeFile : mergeFiles) {
                 assertThat(cacheDirectory.containsFile(mergeFile), equalTo(true));
                 assertThat(cachedLocations.contains(mergeBlobLocations.get(mergeFile)), equalTo(true));
@@ -418,7 +427,54 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             }
         });
         assertThat(commitService.getSafe(shardId).getPendingMergeBlobReferences().contains(mergeBlobReference), equalTo(false));
-        assertThat(mergeBlobReference.firstReferencingBcc(), notNullValue());
+        assertThat(mergeBlobReference.firstReferencingBcc(), equalTo(virtualBcc.blob()));
         assertThat(commitService.getSafe(shardId).getBlobReferenceMap().get(mergeBlob), sameInstance(mergeBlobReference));
+
+        // Randomly, a local reader is opened on the commit that references the merge blob, and is kept until the merge blob is expected to
+        // be only retained by it
+        final boolean holdLocalReader = randomBoolean();
+        final Releasable heldReader = Releasables.releaseOnce(
+            holdLocalReader ? indexShard.acquireSearcher("MergeBlobLifecycleIT") : () -> {}
+        );
+        try {
+            // creates more segments, commits and BCCs, randomly
+            for (int i = 0, rounds = randomIntBetween(2, 6); i < rounds; i++) {
+                indexDocs(indexName, randomIntBetween(50, 200));
+                final int action = randomIntBetween(0, 2);
+                if (action == 0) {
+                    refresh(indexName);
+                } else if (action == 1) {
+                    flush(indexName);
+                }
+            }
+
+            // A force merge merges the merged segment away: no new commit references the merge blob anymore. Merges are not held anymore.
+            MergeBlobLifecyclePlugin.setMergeFinder(MergeFinder.NO_MERGES);
+            MergeBlobLifecyclePlugin.setMergedSegmentWarmer(reader -> {});
+            assertNoFailures(client().admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).get());
+            refresh(indexName);
+            try (var indexCommitRef = indexShard.acquireLastIndexCommit(false)) {
+                for (var commitFile : indexCommitRef.getIndexCommit().getFileNames()) {
+                    assertThat(mergeFiles.contains(commitFile), equalTo(false));
+                }
+            }
+
+            if (holdLocalReader) {
+                // The local reader still uses the files of the merge blob, so the merge blob is retained until the reader is released
+                assertThat(commitService.getSafe(shardId).getBlobReferenceMap().get(mergeBlob), sameInstance(mergeBlobReference));
+                heldReader.close();
+            }
+        } finally {
+            heldReader.close();
+        }
+
+        // Nothing retains the merge blob anymore: it is released, and the commit service does not locate its files anymore
+        assertBusy(() -> {
+            assertThat(commitService.getSafe(shardId).getBlobReferenceMap().containsKey(mergeBlob), equalTo(false));
+            for (var mergeFile : mergeFiles) {
+                assertThat(commitService.getBlobLocation(shardId, mergeFile), nullValue());
+                assertThat(Files.exists(indexPath.resolve(mergeFile)), equalTo(false));
+            }
+        });
     }
 }

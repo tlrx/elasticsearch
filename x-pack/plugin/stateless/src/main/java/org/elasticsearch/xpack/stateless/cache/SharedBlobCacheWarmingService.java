@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.LazyRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
@@ -1743,10 +1744,10 @@ public class SharedBlobCacheWarmingService {
         }
 
         void run() {
-            HashMap<BccBlob, Long> locations = new HashMap<>();
+            HashMap<Blob, Long> locations = new HashMap<>();
             for (BlobLocation location : locationsToWarm) {
                 // compute the largest position in the blob that needs to be warmed
-                locations.compute(location.bccBlob(), (blobFile, existingLength) -> {
+                locations.compute(location.blob(), (blob, existingLength) -> {
                     long embeddedEndOffset = location.offset() + location.fileLength();
                     if (existingLength == null) {
                         return embeddedEndOffset;
@@ -1757,10 +1758,10 @@ public class SharedBlobCacheWarmingService {
 
             }
 
-            locations.forEach((blobFile, length) -> {
+            locations.forEach((blob, length) -> {
                 int endingRegion = cacheService.getEndingRegion(length);
                 for (int i = 0; i <= endingRegion; i++) {
-                    scheduleWarmingTask(new WarmBlobRegionTask(warmingRun.type, blobFile, i, listeners.acquire()));
+                    scheduleWarmingTask(new WarmBlobRegionTask(warmingRun.type, blob, i, listeners.acquire()));
                 }
             });
         }
@@ -1978,11 +1979,11 @@ public class SharedBlobCacheWarmingService {
         /// Warms a single blob region. Holds the [#warmingTaskRunner] slot until the [SharedBlobCacheService#maybeFetchRegion] completes
         /// and so the number of the in flight to-read regions is bounded by the limit of [#warmingTaskRunner].
         protected class WarmBlobRegionTask extends AbstractWarmingTask {
-            private final BccBlob bccBlob;
+            private final Blob bccBlob;
             private final int region;
             private final ActionListener<Void> listener;
 
-            WarmBlobRegionTask(Type type, BccBlob bccBlob, int region, ActionListener<Void> listener) {
+            WarmBlobRegionTask(Type type, Blob bccBlob, int region, ActionListener<Void> listener) {
                 super(type, warmingTaskNumber.getAndIncrement());
                 assert region >= 0 : region;
                 this.bccBlob = Objects.requireNonNull(bccBlob);

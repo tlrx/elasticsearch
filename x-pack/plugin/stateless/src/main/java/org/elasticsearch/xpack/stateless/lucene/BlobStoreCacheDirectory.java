@@ -197,7 +197,12 @@ public abstract class BlobStoreCacheDirectory extends ByteSizeDirectory {
             final long maxBccGen = maxBccGeneration;
             cacheService.forceEvict(shardId, (key, region) -> {
                 final String blobName = key.fileName();
-                final long bccGeneration = BccBlob.parseGenerationFromBlobName(blobName);
+                final var blob = Blob.of(blobName, key.primaryTerm());
+                // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+                if (blob instanceof MergeBlob) {
+                    return false;
+                }
+                final long bccGeneration = ((BccBlob) blob).termAndGeneration().generation();
 
                 BitSet activeRegions = activeRegionsByBccGen.get(bccGeneration);
                 if (activeRegions != null && activeRegions.get(region)) {

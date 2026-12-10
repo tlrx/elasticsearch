@@ -214,7 +214,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             );
         }
         if (MERGE_BLOBS_ENABLED) {
-            final boolean injectMergeBlobs = randomBoolean();
+            final boolean injectMergeBlobs = injectMergeBlobs();
             MergeBlobInjector.resetWithEnabledAndRandomSeed(injectMergeBlobs, randomLong());
             if (injectMergeBlobs) {
                 mergeBlobLogCapture = MockLog.capture("");
@@ -263,6 +263,10 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
 
     public int getUploadMaxCommits() {
         return uploadMaxCommits;
+    }
+
+    protected boolean injectMergeBlobs() {
+        return randomBoolean();
     }
 
     /// Merge blobs are never deleted, so every injected blob must still be readable unchanged, unless its index was deleted or its

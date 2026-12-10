@@ -1440,6 +1440,36 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         return null;
     }
 
+    @Nullable
+    public BlobLocation getBlobLocationIfUploaded(ShardId shardId, String fileName) {
+        final var commitState = getSafe(shardsCommitsStates, shardId);
+        final var commitAndBlobLocation = commitState.blobLocations.get(fileName);
+        if (commitAndBlobLocation == null) {
+            return null;
+        }
+        final BlobLocation blobLocation = commitAndBlobLocation.blobLocation;
+        final boolean uploaded = switch (blobLocation.blob()) {
+            case BccBlob bccBlob -> {
+                final var latestUploadedBcc = commitState.latestUploadedBcc;
+                yield latestUploadedBcc != null && bccBlob.termAndGeneration().compareTo(latestUploadedBcc.primaryTermAndGeneration()) <= 0;
+            }
+            // The files of a merge blob are only registered in blobLocations once the blob is uploaded, and only warmed-before-merge once
+            // they have been published in a commit
+            case MergeBlob ignored -> {
+                if (Assertions.ENABLED) {
+                    final var latestUploadedBcc = commitState.latestUploadedBcc;
+                    if (latestUploadedBcc != null) {
+                        final var firstReferencingBcc = commitAndBlobLocation.blobReference().firstReferencingBcc();
+                        assert firstReferencingBcc != null;
+                        assert firstReferencingBcc.termAndGeneration().compareTo(latestUploadedBcc.primaryTermAndGeneration()) <= 0;
+                    }
+                }
+                yield true;
+            }
+        };
+        return uploaded ? blobLocation : null;
+    }
+
     /**
      * Returns all still-tracked blob files that have been uploaded with generation at or below {@code maxUploadedGeneration},
      * including blobs pending async deletion. Blobs created after relocation started are never uploaded
@@ -3740,8 +3770,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 // opened yet, meaning that's not part of the remainingReferencedBlobs
                 boolean shouldCloseLocalReaders = switch (blobReference.blob()) {
                     case BccBlob bccBlob -> bccBlob.termAndGeneration().generation() <= bccHoldingClosedCommit;
-                    // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
-                    case MergeBlob ignored -> false;
+                    case MergeBlob ignored -> {
+                        final var firstReferencingBcc = blobReference.firstReferencingBcc();
+                        yield firstReferencingBcc != null && firstReferencingBcc.termAndGeneration().generation() <= bccHoldingClosedCommit;
+                    }
                 };
                 if (shouldCloseLocalReaders) {
                     blobReference.closedLocalReaders();
