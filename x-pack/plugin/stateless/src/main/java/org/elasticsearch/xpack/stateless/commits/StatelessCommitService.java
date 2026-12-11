@@ -3534,7 +3534,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // Sometimes shard can be deleted (see `isDeleted` flag) before new commit upload message is sent out
             // hence registerUnpromoteableCommitRefs can return false since the BlobReference search node sets has been cleared by the index
             // deletion
-            assert success || isDeleted || (commitReference.firstReachableBcc() != null
+            assert success
+                || isDeleted
+                || (commitReference.firstReachableBcc() != null
                     && commitReference.firstReachableBcc().generation() < uploadedGenerationNotified.get());
         }
 
@@ -3770,7 +3772,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // first new commit notification, the unused BCCs would be released and potentially deleted.
             for (BlobReference blobReference : blobReferenceMap.values()) {
                 if (blobReference.blob() instanceof MergeBlob) {
-                    // TODO(merge-blobs) register the joining node on merge blobs too, like for BCC blobs. This requires that the merge blobs
+                    // TODO(merge-blobs) register the joining node on merge blobs too, like for BCC blobs. This requires that the merge
+                    // blobs
                     // referenced by the commit given to the recovering search shard are also required to be registered (the set of
                     // primaryTermAndGenerations only contains BCCs), and that the recovering search shard is released from them once it
                     // responds to a new commit notification.

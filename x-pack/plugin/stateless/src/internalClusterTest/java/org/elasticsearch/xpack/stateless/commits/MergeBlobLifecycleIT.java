@@ -16,6 +16,8 @@ import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.IOContext;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -28,9 +30,11 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.EngineConfig;
+import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.action.PrefetchMergeBlobRequest;
@@ -48,6 +52,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -59,7 +64,6 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFa
 import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -135,7 +139,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
 
         @Override
         public void warm(LeafReader reader) throws IOException {
-            //assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.MERGE);
+            // assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.MERGE);
             final var merge = new DelayedMerge(Lucene.segmentReader(reader), new PlainActionFuture<>());
             queue.add(merge);
             try {
@@ -221,6 +225,52 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         }
     }
 
+    /// The result of [#uploadMergeBlob]
+    private record UploadedMergeBlob(
+        MergeBlob blob,
+        Map<String, BlobLocation> locations,
+        int size,
+        StatelessCommitService.ShardCommitState.BlobReference reference
+    ) {}
+
+    /// Simulates the upload of the merge blob of a merged segment, which the merge thread does from the merged segment warmer: the files of
+    /// the merged segment are written back to back in a single blob of the object store, then the merge blob is tracked by the commit
+    /// service and the given search nodes are registered on it.
+    ///
+    /// TODO(merge-blobs) replace with the real upload once it is implemented
+    private UploadedMergeBlob uploadMergeBlob(SegmentReader segment, String indexNode, IndexShard indexShard, Set<String> searchNodeIds)
+        throws IOException {
+        final var shardId = indexShard.shardId();
+        final var segmentInfo = segment.getSegmentInfo();
+        final var indexDirectory = IndexDirectory.unwrapDirectory(segment.directory());
+        final var mergeBlob = new MergeBlob(MergeBlob.blobName(segmentInfo.info.getId()), indexShard.getOperationPrimaryTerm());
+        final var locations = new HashMap<String, BlobLocation>();
+        final var content = new ByteArrayOutputStream();
+        for (var file : segmentInfo.files()) {
+            final byte[] fileContent = new byte[Math.toIntExact(indexDirectory.fileLength(file))];
+            try (var input = indexDirectory.openInput(file, IOContext.READONCE)) {
+                input.readBytes(fileContent, 0, fileContent.length);
+            }
+            locations.put(file, new BlobLocation(mergeBlob, content.size(), fileContent.length));
+            content.write(fileContent);
+        }
+        // the merge thread is not allowed to write blobs
+        final var threadPool = internalCluster().getInstance(ThreadPool.class, indexNode);
+        safeAwait(
+            (ActionListener<Void> listener) -> threadPool.generic()
+                .execute(
+                    ActionRunnable.run(
+                        listener,
+                        () -> getObjectStoreService(indexNode).getProjectBlobContainer(shardId, mergeBlob.primaryTerm())
+                            .writeBlob(OperationPurpose.INDICES, mergeBlob.blobName(), new BytesArray(content.toByteArray()), true)
+                    )
+                )
+        );
+        final var commitService = internalCluster().getInstance(StatelessCommitService.class, indexNode);
+        final var reference = commitService.getSafe(shardId).createBlobReference(mergeBlob, locations, searchNodeIds);
+        return new UploadedMergeBlob(mergeBlob, locations, content.size(), reference);
+    }
+
     @Override
     protected boolean injectMergeBlobs() {
         return !MERGE_BLOBS_ENABLED && super.injectMergeBlobs();
@@ -256,7 +306,9 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
         final var indexNode = startMasterAndIndexNode();
         final int numReplicas = randomIntBetween(0, 3);
-        final Set<String> searchNodeIds = startSearchNodes(numReplicas).stream().map(ESIntegTestCase::getNodeId).collect(toUnmodifiableSet());
+        final Set<String> searchNodeIds = startSearchNodes(numReplicas).stream()
+            .map(ESIntegTestCase::getNodeId)
+            .collect(toUnmodifiableSet());
         ensureStableCluster(1 + numReplicas);
         final String indexName = randomIdentifier();
         createIndex(
@@ -325,26 +377,15 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             }
         }
 
-        // Simulates the upload of the merge blob, which the merge thread does while it is held by the warmer: the files of the merged segment
-        // are written back to back in a single blob of the object store, then the merge blob is tracked by the commit service.
-        // TODO(merge-blobs) replace with the real upload once it is implemented
-        final var mergeBlobLocations = new HashMap<String, BlobLocation>();
-        final var mergeBlobContent = new ByteArrayOutputStream();
-        for (var mergeFile : mergeFiles) {
-            final byte[] fileContent = new byte[Math.toIntExact(indexDirectory.fileLength(mergeFile))];
-            try (var input = indexDirectory.openInput(mergeFile, IOContext.READONCE)) {
-                input.readBytes(fileContent, 0, fileContent.length);
-            }
-            mergeBlobLocations.put(mergeFile, new BlobLocation(mergeBlob, mergeBlobContent.size(), fileContent.length));
-            mergeBlobContent.write(fileContent);
-        }
-        // a merged segment is only referenced from a merge blob instead of being copied in a BCC from a minimum size
-        assertThat((long) mergeBlobContent.size(), greaterThanOrEqualTo(1024L));
-        shardContainer.writeBlob(OperationPurpose.INDICES, mergeBlob.blobName(), new BytesArray(mergeBlobContent.toByteArray()), true);
+        // Simulates the upload of the merge blob, which the merge thread does while it is held by the warmer
+        final var uploaded = uploadMergeBlob(merge.segment(), indexNode, indexShard, searchNodeIds);
+        final var mergeBlobLocations = uploaded.locations();
+        final var mergeBlobContentSize = uploaded.size();
+        final var mergeBlobReference = uploaded.reference();
         assertThat(shardContainer.blobExists(OperationPurpose.INDICES, mergeBlob.blobName()), equalTo(true));
-        final var mergeBlobReference = commitService.getSafe(shardId).createBlobReference(mergeBlob, mergeBlobLocations, searchNodeIds);
 
-        // the merge blob is tracked, retained until a commit includes the merged segment, and the files of the merged segment are located in it
+        // the merge blob is tracked, retained until a commit includes the merged segment, and the files of the merged segment are located
+        // in it
         assertThat(commitService.getSafe(shardId).getBlobReferenceMap().get(mergeBlob), sameInstance(mergeBlobReference));
         assertThat(commitService.getSafe(shardId).getPendingMergeBlobReferences().contains(mergeBlobReference), equalTo(true));
         assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
@@ -375,7 +416,8 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             }
         }
 
-        // if a BCC was created after the merge upload but before prefetching is completed, it doesn't reference any of the new merge files yet
+        // if a BCC was created after the merge upload but before prefetching is completed, it doesn't reference any of the new merge files
+        // yet
         assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
         // and its commit notification neither retains nor releases the search nodes of a merge blob that is in no commit
         assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds));
@@ -391,7 +433,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         // TODO(merge-blobs) replace with the real request once it is sent by the indexing shard
         if (numReplicas > 0) {
             final var shardRoutingTable = clusterService().state().routingTable().shardRoutingTable(shardId);
-            final var prefetchRequest = new PrefetchMergeBlobRequest(shardRoutingTable, mergeBlob, mergeBlobContent.size(), null);
+            final var prefetchRequest = new PrefetchMergeBlobRequest(shardRoutingTable, mergeBlob, mergeBlobContentSize, null);
             client(indexNode).execute(TransportPrefetchMergeBlobAction.TYPE, prefetchRequest).actionGet();
             // the search nodes stay registered until they are released
             assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds));
@@ -491,7 +533,10 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
 
             // A force merge merges the merged segment away: no new commit references the merge blob anymore. Merges are not held anymore.
             MergeBlobLifecyclePlugin.setMergeFinder(MergeFinder.NO_MERGES);
-            MergeBlobLifecyclePlugin.setMergedSegmentWarmer(reader -> {});
+            // The merged segment of the force merge is uploaded in a merge blob too, without being held.
+            MergeBlobLifecyclePlugin.setMergedSegmentWarmer(
+                reader -> uploadMergeBlob(Lucene.segmentReader(reader), indexNode, indexShard, searchNodeIds)
+            );
             assertNoFailures(client().admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).get());
             refresh(indexName);
             // The BCC that is uploaded and notified does not reference the merge blob: once the search nodes use it, they release the
