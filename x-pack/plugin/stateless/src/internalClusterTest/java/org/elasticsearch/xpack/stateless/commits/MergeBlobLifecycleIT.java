@@ -30,8 +30,11 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.TestUtils;
+import org.elasticsearch.xpack.stateless.action.PrefetchMergeBlobRequest;
+import org.elasticsearch.xpack.stateless.action.TransportPrefetchMergeBlobAction;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.junit.After;
@@ -51,6 +54,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static java.util.stream.Collectors.toUnmodifiableSet;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.hamcrest.Matchers.equalTo;
@@ -172,6 +176,13 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
             super(settings);
         }
 
+        @Override
+        public List<ActionHandler> getActions() {
+            var actions = new ArrayList<ActionHandler>(super.getActions());
+            actions.add(new ActionHandler(TransportPrefetchMergeBlobAction.TYPE, TransportPrefetchMergeBlobAction.class));
+            return actions;
+        }
+
         static void setMergeFinder(MergeFinder finder) {
             mergeFinder = finder;
         }
@@ -244,10 +255,13 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
     public void testSelectedSegmentsAreMergedAndReachTheWarmer() throws Exception {
         assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
         final var indexNode = startMasterAndIndexNode();
+        final int numReplicas = randomIntBetween(0, 3);
+        final Set<String> searchNodeIds = startSearchNodes(numReplicas).stream().map(ESIntegTestCase::getNodeId).collect(toUnmodifiableSet());
+        ensureStableCluster(1 + numReplicas);
         final String indexName = randomIdentifier();
         createIndex(
             indexName,
-            indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build()
+            indexSettings(1, numReplicas).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build()
         );
         ensureGreen(indexName);
 
@@ -328,12 +342,14 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         assertThat((long) mergeBlobContent.size(), greaterThanOrEqualTo(1024L));
         shardContainer.writeBlob(OperationPurpose.INDICES, mergeBlob.blobName(), new BytesArray(mergeBlobContent.toByteArray()), true);
         assertThat(shardContainer.blobExists(OperationPurpose.INDICES, mergeBlob.blobName()), equalTo(true));
-        final var mergeBlobReference = commitService.getSafe(shardId).createBlobReference(mergeBlob, mergeBlobLocations, Set.of());
+        final var mergeBlobReference = commitService.getSafe(shardId).createBlobReference(mergeBlob, mergeBlobLocations, searchNodeIds);
 
         // the merge blob is tracked, retained until a commit includes the merged segment, and the files of the merged segment are located in it
         assertThat(commitService.getSafe(shardId).getBlobReferenceMap().get(mergeBlob), sameInstance(mergeBlobReference));
         assertThat(commitService.getSafe(shardId).getPendingMergeBlobReferences().contains(mergeBlobReference), equalTo(true));
         assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
+        // the search nodes that are about to be asked to prefetch the merge blob are registered on it
+        assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds));
 
         for (var mergeFile : mergeFiles) {
             // Merge files have a blob location now
@@ -361,6 +377,8 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
 
         // if a BCC was created after the merge upload but before prefetching is completed, it doesn't reference any of the new merge files yet
         assertThat(mergeBlobReference.firstReferencingBcc(), nullValue());
+        // and its commit notification neither retains nor releases the search nodes of a merge blob that is in no commit
+        assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds));
         if (createCommitAfterMergeUpload) {
             var bcc = commitService.getLatestUploadedBcc(indexShard.shardId());
             Set<String> bccAllInternalFiles = bcc.getAllInternalFiles();
@@ -368,6 +386,19 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
                 assertThat(bccAllInternalFiles.contains(mergeFile), equalTo(false));
             }
         }
+
+        // The merge thread, which is held by the warmer, asks the search shards to prefetch the merge blob once it is uploaded.
+        // TODO(merge-blobs) replace with the real request once it is sent by the indexing shard
+        if (numReplicas > 0) {
+            final var shardRoutingTable = clusterService().state().routingTable().shardRoutingTable(shardId);
+            final var prefetchRequest = new PrefetchMergeBlobRequest(shardRoutingTable, mergeBlob, mergeBlobContent.size(), null);
+            client(indexNode).execute(TransportPrefetchMergeBlobAction.TYPE, prefetchRequest).actionGet();
+            // the search nodes stay registered until they are released
+            assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds));
+        }
+        // once the search nodes responded, they are released: no search node retains the merge blob, but it can still be registered again
+        mergeBlobReference.releaseSearchNodes(searchNodeIds);
+        assertThat(mergeBlobReference.getSearchNodes(), equalTo(Set.of()));
 
         final boolean abortMergeAfterMergeUpload = randomBoolean();
         if (abortMergeAfterMergeUpload) {
@@ -412,6 +443,8 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
 
         // once the VBCC is uploaded, the cache directory serves the files of the merged segment from the merge blob
         flush(indexName);
+        // and the notification of the uploaded BCC registers the search nodes again on the merge blob that its commit references
+        assertBusy(() -> assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds)));
         assertBusy(() -> {
             final var cachedLocations = cacheDirectory.getBlobFileRanges().stream().map(BlobFileRanges::blobLocation).toList();
             for (var mergeFile : mergeFiles) {
@@ -429,6 +462,10 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
         assertThat(commitService.getSafe(shardId).getPendingMergeBlobReferences().contains(mergeBlobReference), equalTo(false));
         assertThat(mergeBlobReference.firstReferencingBcc(), equalTo(virtualBcc.blob()));
         assertThat(commitService.getSafe(shardId).getBlobReferenceMap().get(mergeBlob), sameInstance(mergeBlobReference));
+        // the local files are released, so the merge blob is now retained by the search nodes registered by the commit notification
+        // (and the BCC that references it), and the response of the search nodes does not release it as the BCC is in use
+        assertThat(mergeBlobReference.hasReferences(), equalTo(true));
+        assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds));
 
         // Randomly, a local reader is opened on the commit that references the merge blob, and is kept until the merge blob is expected to
         // be only retained by it
@@ -448,11 +485,18 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
                 }
             }
 
+            // The latest commits still reference the merge blob: the notification of the last BCC keeps the search nodes registered on it
+            flush(indexName);
+            assertBusy(() -> assertThat(mergeBlobReference.getSearchNodes(), equalTo(searchNodeIds)));
+
             // A force merge merges the merged segment away: no new commit references the merge blob anymore. Merges are not held anymore.
             MergeBlobLifecyclePlugin.setMergeFinder(MergeFinder.NO_MERGES);
             MergeBlobLifecyclePlugin.setMergedSegmentWarmer(reader -> {});
             assertNoFailures(client().admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).get());
             refresh(indexName);
+            // The BCC that is uploaded and notified does not reference the merge blob: once the search nodes use it, they release the
+            // merge blob
+            flush(indexName);
             try (var indexCommitRef = indexShard.acquireLastIndexCommit(false)) {
                 for (var commitFile : indexCommitRef.getIndexCommit().getFileNames()) {
                     assertThat(mergeFiles.contains(commitFile), equalTo(false));
@@ -470,6 +514,7 @@ public class MergeBlobLifecycleIT extends AbstractStatelessPluginIntegTestCase {
 
         // Nothing retains the merge blob anymore: it is released, and the commit service does not locate its files anymore
         assertBusy(() -> {
+            assertThat(mergeBlobReference.getSearchNodes(), nullValue());
             assertThat(commitService.getSafe(shardId).getBlobReferenceMap().containsKey(mergeBlob), equalTo(false));
             for (var mergeFile : mergeFiles) {
                 assertThat(commitService.getBlobLocation(shardId, mergeFile), nullValue());
